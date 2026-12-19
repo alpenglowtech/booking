@@ -56,7 +56,9 @@ const state = {
   hidden: new Set(JSON.parse(store.get('hiddenRooms') || '[]')),
   quotaCache: {},
   timer: null,
+  routeSeq: 0,
 };
+const stale = (seq) => seq !== state.routeSeq;
 const isAdmin = () => state.me?.role === 'admin';
 
 // ---------- Supabase 連線 ----------
@@ -149,6 +151,7 @@ const logo = () => `<span class="brand-logo"><svg viewBox="0 0 24 24" width="18"
 // ---------- 登入 ----------
 async function renderLogin() {
   clearInterval(state.timer);
+  state.routeSeq++;
   $('#modal-root').innerHTML = '';
   let site = '會議室預約';
   try { site = (await rpc('public_site_name')) || site; } catch { /* 用預設名稱 */ }
@@ -233,15 +236,20 @@ function route() {
   $('#layout')?.classList.remove('menu-open');
   $('#modal-root').innerHTML = '';
   const main = $('#main');
+  const seq = ++state.routeSeq;
   main.innerHTML = '<div class="empty">載入中…</div>';
-  pages[p](main).catch((e) => { main.innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+  pages[p](main).catch((e) => {
+    if (stale(seq) || !$('#main')) return; // 已經換到別的頁面，舊的結果不要寫回去
+    main.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  });
 }
 window.addEventListener('hashchange', route);
 
 // ---------- 額度 ----------
 async function getQuota(month) {
-  if (!state.quotaCache[month]) state.quotaCache[month] = await rpc('get_quota', { p_month: month });
-  return state.quotaCache[month];
+  let q = state.quotaCache[month];
+  if (!q) { q = await rpc('get_quota', { p_month: month }); state.quotaCache[month] = q; }
+  return q;
 }
 function quotaCardHtml(q) {
   const pct = q.quota ? Math.min(100, (q.used / q.quota) * 100) : 100;
@@ -257,6 +265,7 @@ function quotaCardHtml(q) {
 
 // ---------- 預約日曆 ----------
 async function pageCalendar(main) {
+  const seq = state.routeSeq;
   const admin = isAdmin();
   main.innerHTML = `
     <div class="page-head"><h1>${admin ? '預約總覽' : '預約會議室'}</h1>
@@ -276,6 +285,7 @@ async function pageCalendar(main) {
 
   state.rooms = await rpc('list_rooms', { p_all: false });
   if (admin) state.teams = (await rpc('admin_list_teams')).filter((t) => t.active);
+  if (stale(seq) || !$('#c-wrap')) return;
   if (!state.rooms.length) {
     $('#c-wrap').innerHTML = `<div class="empty">還沒有任何會議室。${admin ? '<a href="#/admin/rooms">前往新增會議室</a>' : '請聯繫管理員。'}</div>`;
     return;
@@ -294,6 +304,7 @@ async function pageCalendar(main) {
   });
   setupCalendarInput($('#c-wrap'));
   await loadCal(true);
+  if (stale(seq)) return;
 
   // 每分鐘自動更新，看到別人剛預約的時段
   state.timer = setInterval(() => {
@@ -309,13 +320,17 @@ function calRange() {
 }
 
 async function loadCal(scrollToNow, keepScroll = false) {
+  const seq = state.routeSeq;
   const [from, to] = calRange();
   const wrap = $('#c-wrap');
   const prevScroll = wrap ? wrap.scrollTop : 0;
-  state.bookings = await rpc('list_bookings', { p_from: ymd(from), p_to: ymd(to) });
+  const bookings = await rpc('list_bookings', { p_from: ymd(from), p_to: ymd(to) });
+  if (stale(seq) || !$('#c-wrap')) return;
+  state.bookings = bookings;
   if (!isAdmin()) {
     state.quotaCache = keepScroll ? state.quotaCache : {};
     const q = await getQuota(ymd(state.cursor).slice(0, 7));
+    if (stale(seq) || !$('#quota')) return;
     $('#quota').innerHTML = quotaCardHtml(q);
   }
   renderCal();
@@ -357,6 +372,7 @@ function layoutLanes(list) {
 }
 
 function renderCal() {
+  if (!$('#c-wrap')) return;
   const S = state.settings;
   const slot = S.slot_min, open = S.open_hour * 60, close = S.close_hour * 60;
   const SH = 26, ppm = SH / slot, H = ((close - open) / slot) * SH;
